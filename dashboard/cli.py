@@ -1,9 +1,12 @@
 """Bounded, secret-safe CLI execution. No shell or caller-supplied executable."""
 import asyncio
+import fcntl
 import os
 import signal
 import pty
 import re
+import struct
+import termios
 
 MAX_OUTPUT = 2_000_000
 
@@ -69,6 +72,10 @@ async def run_cli(args: list[str], *, stdin: str | None = None, timeout: float =
 async def run_remove(selector: str, toolkit: str, *, timeout: float = 30) -> None:
     """Answer only the inspected Composio prompt after verifying its account note."""
     master, slave = pty.openpty()
+    # The Clack TUI wraps to the terminal width. A pty with no window size reports
+    # width 0, so every glyph lands on its own line and the label regexes below can
+    # never match. Give the child a real geometry.
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 120, 0, 0))
     proc = None
     loop = asyncio.get_running_loop()
     finished = loop.create_future()
@@ -109,11 +116,15 @@ async def run_remove(selector: str, toolkit: str, *, timeout: float = 30) -> Non
             loop.remove_reader(master)
             if not finished.done(): finished.set_exception(ComposioError('size-limit'))
             return
-        if answer_timer is not None: answer_timer.cancel()
-        if not answered and b'?' in captured:
-            # Let one terminal rendering settle; additional output restarts
-            # validation rather than matching historical prompt substrings.
-            answer_timer = loop.call_later(.06, confirm_active_prompt)
+        if not answered:
+            # Arm the settle timer only once the *prompt line itself* is on screen.
+            # `b'?' in captured` is useless: the cursor-hide sequence ESC[?25l contains
+            # a literal '?', so that test fires on the first chunk of every render.
+            marker = f'Remove {toolkit} connection?'.encode()
+            if marker in captured and (answer_timer is None or answer_timer.cancelled()):
+                # Do NOT reset on later chunks: the Clack TUI re-renders the spinner
+                # every few dozen milliseconds, so a resetting timer never fires.
+                answer_timer = loop.call_later(.06, confirm_active_prompt)
     try:
         try:
             proc = await asyncio.create_subprocess_exec('composio', 'connections', 'remove', selector,
